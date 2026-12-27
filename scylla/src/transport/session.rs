@@ -1058,11 +1058,16 @@ where
                 None
             };
 
+        let configured_nodes = || {
+            known_nodes
+                .into_iter()
+                .map(InternalKnownNode::from)
+                .collect()
+        };
         #[cfg(not(feature = "cloud"))]
-        let cloud_known_nodes: Option<Vec<InternalKnownNode>> = None;
-
-        let known_nodes = cloud_known_nodes
-            .unwrap_or_else(|| known_nodes.into_iter().map(|node| node.into()).collect());
+        let known_nodes: Vec<InternalKnownNode> = configured_nodes();
+        #[cfg(feature = "cloud")]
+        let known_nodes = cloud_known_nodes.unwrap_or_else(configured_nodes);
 
         // Ensure there is at least one known node
         if known_nodes.is_empty() {
