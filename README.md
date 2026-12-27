@@ -99,3 +99,14 @@ at your option.
 [ScyllaDB]: https://www.scylladb.com/
 [Tokio]: https://crates.io/crates/tokio
 [cassandra-rs]: https://github.com/Metaswitch/cassandra-rs
+
+### Ferrosa read cancellation
+
+When a v4 server advertises `FERROSA_CANCEL_READ=1`, the driver opts
+in during STARTUP. Dropping an in-flight request queues a one-way
+OPTIONS control frame on stream -2 carrying the original stream ID as
+a big-endian short. The server decides whether the operation is a
+cancellable read. The driver retains the orphan ID until the original
+response arrives. The extension allows overload errors at capacity.
+Other servers receive no control frames. Dropping a pager also stops
+its prefetch worker, including during the first page wait.

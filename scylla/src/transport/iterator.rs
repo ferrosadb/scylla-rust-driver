@@ -556,6 +556,7 @@ where
 /// to the middle-man [Row] type. This is inefficient, especially if
 /// [Row] is not the intended target type.
 pub struct QueryPager {
+    _worker: PagerWorkerGuard,
     current_page: RawRowLendingIterator,
     page_receiver: mpsc::Receiver<Result<ReceivedPage, QueryError>>,
     tracing_ids: Vec<Uuid>,
@@ -566,6 +567,13 @@ pub struct QueryPager {
 // to manually deserialize a row.
 // The `ColumnIterator` borrows from the `QueryPager`, and the [futures::Stream] trait
 // does not allow for such a pattern. Lending streams are not a thing yet.
+struct PagerWorkerGuard(tokio::task::AbortHandle);
+impl Drop for PagerWorkerGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl QueryPager {
     /// Returns the next item (`ColumnIterator`) from the stream.
     ///
@@ -940,13 +948,14 @@ impl QueryPager {
         worker_task: impl Future<Output = PageSendAttemptedProof> + Send + 'static,
         mut receiver: mpsc::Receiver<Result<ReceivedPage, QueryError>>,
     ) -> Result<Self, QueryError> {
-        tokio::task::spawn(worker_task);
+        // Hold the guard while waiting for the first page, then transfer it
+        // to the pager so abandoning a later page cancels prefetch too.
+        let worker = PagerWorkerGuard(tokio::task::spawn(worker_task).abort_handle());
 
         // This unwrap is safe because:
         // - The future returned by worker.work sends at least one item
         //   to the channel (the PageSendAttemptedProof helps enforce this)
-        // - That future is polled in a tokio::task which isn't going to be
-        //   cancelled
+        // - The guard only aborts the worker once this receiver is abandoned.
         let page_received = receiver.recv().await.unwrap()?;
         let raw_rows_with_deserialized_metadata =
             page_received.rows.deserialize_metadata().map_err(|err| {
@@ -956,6 +965,7 @@ impl QueryPager {
         Ok(Self {
             current_page: RawRowLendingIterator::new(raw_rows_with_deserialized_metadata),
             page_receiver: receiver,
+            _worker: worker,
             tracing_ids: if let Some(tracing_id) = page_received.tracing_id {
                 vec![tracing_id]
             } else {
@@ -1192,3 +1202,26 @@ mod legacy {
 }
 #[allow(deprecated)]
 pub use legacy::{LegacyNextRowError, LegacyRowIterator, LegacyTypedRowIterator};
+
+#[tokio::test]
+async fn cancel_read_drops_inflight_pager_worker() {
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (guard, done) = tokio::sync::oneshot::channel::<()>();
+    let (sender, receiver) = mpsc::channel(1);
+    let mut page = Box::pin(QueryPager::new_from_worker_future(
+        async move {
+            let _keep = (sender, guard);
+            started.send(()).unwrap();
+            std::future::pending().await
+        },
+        receiver,
+    ));
+    tokio::select! { _=&mut page=>panic!("unexpected page"), _=ready=>{} }
+    drop(page);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), done)
+            .await
+            .expect("pager still polling database")
+            .is_err()
+    );
+}

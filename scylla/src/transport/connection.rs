@@ -93,6 +93,7 @@ pub(crate) struct Connection {
 }
 
 struct RouterHandle {
+    cancel_reads: std::sync::atomic::AtomicBool,
     submit_channel: mpsc::Sender<Task>,
 
     // Each request send by `Connection::send_request` needs a unique request id.
@@ -168,7 +169,7 @@ struct ResponseHandler {
     request_id: RequestId,
 }
 
-// Used to notify `Connection::orphaner` about `Connection::send_request`
+// Used to notify `Connection::writer` about `Connection::send_request`
 // future being dropped before receiving response.
 struct OrphanhoodNotifier<'a> {
     enabled: bool,
@@ -666,6 +667,7 @@ impl Connection {
         let (orphan_notification_sender, orphan_notification_receiver) = mpsc::unbounded_channel();
 
         let router_handle = Arc::new(RouterHandle {
+            cancel_reads: Default::default(),
             submit_channel: sender,
             request_id_generator: AtomicU64::new(0),
             orphan_notification_sender,
@@ -1580,7 +1582,7 @@ impl Connection {
         let enable_write_coalescing = config.enable_write_coalescing;
 
         let k = Self::keepaliver(
-            router_handle,
+            router_handle.clone(),
             config.keepalive_interval,
             config.keepalive_timeout,
             node_address,
@@ -1596,8 +1598,10 @@ impl Connection {
             &handler_map,
             receiver,
             enable_write_coalescing,
+            orphan_notification_receiver,
+            &router_handle.cancel_reads,
         );
-        let o = Self::orphaner(&handler_map, orphan_notification_receiver);
+        let o = Self::orphan_watchdog(&handler_map);
 
         let result = futures::try_join!(r, w, o, k);
 
@@ -1708,11 +1712,32 @@ impl Connection {
         handler_map: &StdMutex<ResponseHandlerMap>,
         mut task_receiver: mpsc::Receiver<Task>,
         enable_write_coalescing: bool,
+        mut orphans: mpsc::UnboundedReceiver<RequestId>,
+        cancel_reads: &std::sync::atomic::AtomicBool,
     ) -> Result<(), BrokenConnectionError> {
         // When the Connection object is dropped, the sender half
         // of the channel will be dropped, this task will return an error
         // and the whole worker will be stopped
-        while let Some(mut task) = task_receiver.recv().await {
+        loop {
+            // Resolve request IDs on the sole writer. No later request can reuse
+            // the stream on the wire before this control frame has been sent.
+            let mut task = tokio::select! {
+                biased;
+                Some(id) = orphans.recv() => {
+                    let stream = handler_map.try_lock().unwrap().orphan(id);
+                    if let Some(stream) = stream {
+                        if cancel_reads.load(std::sync::atomic::Ordering::Relaxed) {
+                            Self::cancel_read(&mut write_half,stream).await?;
+                        }
+                    }
+                    continue;
+                }
+                next = task_receiver.recv() => match next { Some(t) => t, None => break },
+            };
+            // The orphan notification can precede allocation for queued requests.
+            if task.response_handler.response_sender.is_closed() {
+                continue;
+            }
             let mut num_requests = 0;
             let mut total_sent = 0;
             while let Some(stream_id) = Self::alloc_stream_id(handler_map, task.response_handler) {
@@ -1725,6 +1750,9 @@ impl Connection {
                     .write_all(req_data)
                     .await
                     .map_err(BrokenConnectionErrorKind::WriteError)?;
+                if !orphans.is_empty() || num_requests >= 128 {
+                    break;
+                }
                 task = match task_receiver.try_recv() {
                     Ok(t) => t,
                     Err(_) if enable_write_coalescing => {
@@ -1750,43 +1778,38 @@ impl Connection {
         Ok(())
     }
 
-    // This task receives notifications from `OrphanhoodNotifier`s and tries to
-    // mark streams as orphaned. It also checks count of old orphans periodically.
-    // After an ald orphan threshold is reached, `orphaner` returns an error
-    // causing the connection to break.
-    async fn orphaner(
+    // Negotiated v4 OPTIONS extension on reserved stream -2. The original
+    // request still receives one terminal response, releasing the orphan ID.
+    async fn cancel_read(
+        writer: &mut (impl AsyncWrite + Unpin),
+        stream: i16,
+    ) -> Result<(), BrokenConnectionError> {
+        let [hi, lo] = stream.to_be_bytes();
+        writer
+            .write_all(&[4, 0, 255, 254, 5, 0, 0, 0, 2, hi, lo])
+            .await
+            .map_err(BrokenConnectionErrorKind::WriteError)?;
+        writer
+            .flush()
+            .await
+            .map_err(BrokenConnectionErrorKind::WriteError)?;
+        Ok(())
+    }
+
+    async fn orphan_watchdog(
         handler_map: &StdMutex<ResponseHandlerMap>,
-        mut orphan_receiver: mpsc::UnboundedReceiver<RequestId>,
     ) -> Result<(), BrokenConnectionError> {
         let mut interval = tokio::time::interval(OLD_AGE_ORPHAN_THRESHOLD);
         loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    // We are guaranteed here that handler_map will not be locked
-                    // by anybody else, so we can do try_lock().unwrap()
-                    let handler_map_guard = handler_map.try_lock().unwrap();
-                    let old_orphan_count = handler_map_guard.old_orphans_count();
-                    if old_orphan_count > OLD_ORPHAN_COUNT_THRESHOLD {
-                        warn!(
-                            "Too many old orphaned stream ids: {}",
-                            old_orphan_count,
-                        );
-                        return Err(BrokenConnectionErrorKind::TooManyOrphanedStreamIds(old_orphan_count as u16).into())
-                    }
-                }
-                Some(request_id) = orphan_receiver.recv() => {
-                    trace!(
-                        "Trying to orphan stream id associated with request_id = {}",
-                        request_id,
-                    );
-                    let mut handler_map_guard = handler_map.try_lock().unwrap(); // Same as above
-                    handler_map_guard.orphan(request_id);
-                }
-                else => { break }
+            interval.tick().await;
+            let count = handler_map.try_lock().unwrap().old_orphans_count();
+            if count > OLD_ORPHAN_COUNT_THRESHOLD {
+                warn!("Too many old orphaned stream ids: {}", count);
+                return Err(
+                    BrokenConnectionErrorKind::TooManyOrphanedStreamIds(count as u16).into(),
+                );
             }
         }
-
-        Ok(())
     }
 
     async fn keepaliver(
@@ -2034,6 +2057,17 @@ pub(crate) async fn open_connection(
     /* Prepare options that the driver opts-in in STARTUP frame. */
     let mut options = HashMap::new();
     protocol_features.add_startup_options(&mut options);
+    if supported
+        .options
+        .get("FERROSA_CANCEL_READ")
+        .is_some_and(|v| v.iter().any(|x| x == "1"))
+    {
+        options.insert(Cow::Borrowed("FERROSA_CANCEL_READ"), Cow::Borrowed("1"));
+        connection
+            .router_handle
+            .cancel_reads
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 
     // The only CQL protocol version supported by the driver.
     options.insert(
@@ -2238,7 +2272,7 @@ impl ResponseHandlerMap {
 
     // Orphan stream_id (associated with this request_id) by moving it to
     // `orphanage_tracker`, and freeing its handler
-    fn orphan(&mut self, request_id: RequestId) {
+    fn orphan(&mut self, request_id: RequestId) -> Option<i16> {
         if let Some(stream_id) = self.request_to_stream.get(&request_id) {
             debug!(
                 "Orphaning stream_id = {} associated with request_id = {}",
@@ -2246,8 +2280,9 @@ impl ResponseHandlerMap {
             );
             self.orphanage_tracker.insert(*stream_id);
             self.handlers.remove(stream_id);
-            self.request_to_stream.remove(&request_id);
+            return self.request_to_stream.remove(&request_id);
         }
+        None
     }
 
     fn old_orphans_count(&self) -> usize {
@@ -2799,5 +2834,96 @@ mod tests {
             .unwrap_err();
 
         let _ = proxy.finish().await;
+    }
+}
+
+#[cfg(test)]
+mod read_cancel_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn frame(socket: &mut tokio::net::TcpStream) -> (i16, u8, Vec<u8>) {
+        let mut h = [0; 9];
+        socket.read_exact(&mut h).await.unwrap();
+        let mut body = vec![0; u32::from_be_bytes(h[5..].try_into().unwrap()) as usize];
+        socket.read_exact(&mut body).await.unwrap();
+        (i16::from_be_bytes([h[2], h[3]]), h[4], body)
+    }
+
+    #[tokio::test]
+    async fn dropping_query_sends_negotiated_cancel_read() {
+        exercise(true).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_peer_never_receives_cancel_read() {
+        exercise(false).await;
+    }
+
+    async fn exercise(enabled: bool) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            open_connection(
+                UntranslatedEndpoint::ContactPoint(crate::transport::node::ResolvedContactPoint {
+                    address,
+                    datacenter: None,
+                }),
+                None,
+                &ConnectionConfig::default(),
+            )
+            .await
+            .unwrap()
+        });
+        let (mut socket, _) = listener.accept().await.unwrap();
+        for (opcode, body) in [
+            (
+                6,
+                if enabled {
+                    &b"\x00\x01\x00\x13FERROSA_CANCEL_READ\x00\x01\x00\x011"[..]
+                } else {
+                    &b"\x00\x00"[..]
+                },
+            ),
+            (2, &[][..]),
+        ] {
+            let (id, _, request) = frame(&mut socket).await;
+            if opcode == 2 {
+                assert_eq!(
+                    request.windows(19).any(|s| s == b"FERROSA_CANCEL_READ"),
+                    enabled
+                );
+            }
+            socket
+                .write_all(&[0x84, 0, 0, id as u8, opcode, 0, 0, 0, body.len() as u8])
+                .await
+                .unwrap();
+            socket.write_all(body).await.unwrap();
+        }
+        let (connection, _errors) = client.await.unwrap();
+        let mut query = Box::pin(connection.query_unpaged("SELECT * FROM ks.t"));
+        let (id, opcode, _) = tokio::select! {
+            result=&mut query=>panic!("unexpected response {result:?}"),
+            f=frame(&mut socket)=>f
+        };
+        assert_eq!(opcode, 7);
+        drop(query);
+        let mut next = Box::pin(connection.query_unpaged("SELECT * FROM ks.other"));
+        let (sid, op, target) = tokio::select! {
+            result=&mut next=>panic!("unexpected reply {result:?}"),
+            f=tokio::time::timeout(Duration::from_secs(2),frame(&mut socket))=>f.unwrap()
+        };
+        if !enabled {
+            assert_eq!(op, 7);
+            assert_ne!(sid, id);
+            return;
+        }
+        assert_eq!((sid, op), (-2, 5));
+        let control = tokio::time::timeout(Duration::from_secs(2), frame(&mut socket))
+            .await
+            .expect("driver left server read running");
+        assert_eq!(target, id.to_be_bytes());
+        assert_eq!(control.1, 7);
+        assert_ne!(control.0, id);
     }
 }
